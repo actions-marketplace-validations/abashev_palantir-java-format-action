@@ -10,7 +10,7 @@ inputs:
   version:
     description: 'Version of palantir-java-formatter to use'
     required: true
-    default: '2.89.0'
+    default: '2.96.0'
   mode:
     description: 'Which files to check: "changed" for files from PR/push, "all" for every .java file'
     required: false
@@ -38,9 +38,34 @@ runs:
 
         echo "suffix=$SUFFIX" >> "$GITHUB_OUTPUT"
 
+    - name: Check for newer palantir-java-format version
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        VERSION="${{ inputs.version }}"
+
+        # Best-effort version check — must never fail the build. The GitHub API
+        # returns 403 for unauthenticated CI requests (rate limit), so authenticate
+        # with the job token when available and tolerate any failure.
+        AUTH=()
+        if [ -n "${GH_TOKEN:-}" ]; then
+          AUTH=(-H "Authorization: Bearer $GH_TOKEN")
+        fi
+
+        LATEST=$(curl -sSL "${AUTH[@]}" -H "Accept: application/vnd.github+json" \
+          https://api.github.com/repos/palantir/palantir-java-format/releases/latest 2>/dev/null \
+          | jq -r '.tag_name // empty' 2>/dev/null || true)
+
+        if [ -z "$LATEST" ]; then
+          echo "Could not check the latest palantir-java-format version — skipping this check."
+        elif [ "$LATEST" != "$VERSION" ]; then
+          echo "::warning::A newer palantir-java-format version is available: $LATEST (you are using $VERSION)"
+        fi
+
     - name: Cache palantir-java-format binary
       id: cache
-      uses: actions/cache@v5
+      uses: actions/cache@v6
       with:
         path: ${{ github.action_path }}/palantir-java-format
         key: palantir-java-format-${{ inputs.version }}-${{ steps.platform.outputs.suffix }}
@@ -76,16 +101,39 @@ runs:
 
         if [ "$MODE" = "all" ]; then
           echo "Mode: all — checking every .java file"
-          FILES=$(find . -name '*.java' -not -path './.git/*' | tr '\n' ' ')
+          FILES=$(find . -name '*.java' -not -path './.git/*' | sed 's|^\./||' | tr '\n' ' ')
         elif [ -n "${{ github.event.pull_request.number }}" ]; then
           echo "Mode: changed (PR #${{ github.event.pull_request.number }})"
-          FILES=$(gh pr diff ${{ github.event.pull_request.number }} --name-only | grep '\.java$' | tr '\n' ' ')
-        elif [ -n "${{ github.event.before }}" ]; then
+          FILES=$(gh pr diff ${{ github.event.pull_request.number }} --name-only | { grep '\.java$' || true; } | tr '\n' ' ')
+        elif [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${{ github.event.before }}" 2>/dev/null; then
           echo "Mode: changed (push ${{ github.event.before }}...${{ github.sha }})"
           FILES=$(git diff --name-only --diff-filter=ACMR ${{ github.event.before }}...${{ github.sha }} -- '*.java' | tr '\n' ' ')
         else
           echo "Mode: changed — unknown event, falling back to all .java files"
-          FILES=$(find . -name '*.java' -not -path './.git/*' | tr '\n' ' ')
+          FILES=$(find . -name '*.java' -not -path './.git/*' | sed 's|^\./||' | tr '\n' ' ')
+        fi
+
+        # Drop files matching patterns in .palantir-java-format-exclude (repo root), if present.
+        # Each non-empty, non-comment line is a git pathspec (relative to the repo root).
+        # This file is the single source of exclusions, shared with the pre-commit hook.
+        EXCLUDE_FILE=".palantir-java-format-exclude"
+        if [ -n "$FILES" ] && [ -f "$EXCLUDE_FILE" ]; then
+          PATTERNS=()
+          while IFS= read -r line || [ -n "$line" ]; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            case "$line" in ''|\#*) continue ;; esac
+            PATTERNS+=("$line")
+          done < "$EXCLUDE_FILE"
+
+          if [ ${#PATTERNS[@]} -gt 0 ]; then
+            EXCLUDED=$(git ls-files --cached --others --exclude-standard -- "${PATTERNS[@]}" 2>/dev/null || true)
+            if [ -n "$EXCLUDED" ]; then
+              echo "Excluding files matching $EXCLUDE_FILE:"
+              printf '%s\n' "$EXCLUDED" | sed 's/^/  /'
+              FILES=$(printf '%s\n' $FILES | grep -vxFf <(printf '%s\n' "$EXCLUDED") | tr '\n' ' ' || true)
+            fi
+          fi
         fi
 
         if [ -z "$FILES" ]; then
